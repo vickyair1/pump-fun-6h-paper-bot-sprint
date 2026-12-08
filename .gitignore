@@ -1,0 +1,7 @@
+kit/
+research/
+kit.tar.gz
+kit-manifest.json
+REPORT-1500.md
+*.tar.gz
+grade-*.json
