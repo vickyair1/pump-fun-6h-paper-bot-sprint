@@ -152,6 +152,20 @@ export interface Params {
   slippageBps: number;
   sellSlippageBps: number; // -1 = same as slippageBps
   minBuy: number;
+  // push extensions
+  smartChunk: boolean; // cap a full sell at the curve's real-reserve token limit
+  useMarkCap: boolean; // pyramid adds may use the mark-based per-batch cap
+  stakeEquityCap: number; // equity used for stake scaling is capped here (0 = uncapped)
+  stakeBuyerCap: number; // stake cap also limited per distinct buyer (0 disables)
+  reStakeMult: number; // stake multiplier for reentries
+  ridePrimeMult: number; // stake multiplier for prime ride entries
+  ridePrimeMbs: number; // prime ride: largest buy share ceiling
+  ridePrimeBuyers: number; // prime ride: minimum distinct buyers
+  primeAgeMax: number; // prime launch: maximum age in slots
+  primeMaxBuyShare: number; // prime launch: largest buy share ceiling
+  primeSellVolMax: number; // prime launch: cumulative sell SOL tolerated
+  rideTpFrac: number; // fraction sold at ride take-profit (1 = all)
+  breadthMaxSlots: number; // maximum concurrent breadth positions
 }
 
 export const DEFAULT_PARAMS: Params = {
@@ -165,7 +179,7 @@ export const DEFAULT_PARAMS: Params = {
   launchFlow5: 0.3,
   launchUpMin: 0,
   launchUpMax: -1,
-  launchMaxBuyShare: 0.35,
+  launchMaxBuyShare: 0.5,
   launchMaxSellVol: 0.2,
   surgeOn: false,
   surgeAgeMin: 3,
@@ -188,47 +202,47 @@ export const DEFAULT_PARAMS: Params = {
   maxCreatorSoldFrac: 0.05,
   reenter: true,
   maxStake: 3,
-  addProfit: 0,
+  addProfit: -0.01,
   addFlowWindow: 5,
   addFlowMin: -999,
-  addAgeMax: 120,
+  addAgeMax: 600,
   addWhileDown: true,
-  addDownAge: 45,
-  stopLoss: 0.18,
+  addDownAge: 300,
+  stopLoss: 0.29,
   trailArm: 0.15,
   trailDrop: 0.08,
-  tp1Gain: 0.14, tp1Frac: 1,
+  tp1Gain: 0.16, tp1Frac: 0.35,
   tp2Gain: 0.8, tp2Frac: 0.4,
   tp3Gain: 3.0, tp3Frac: 0,
-  maxHold: 200,
+  maxHold: 800,
   creatorDumpFrac: 0.0001,
   reversalPct: 0,
-  staleSlots: 0,
+  staleSlots: 60,
   breadthOn: true,
-  breadthAgeMin: 7,
-  breadthAge: 20,
-  breadthBuyers: 3,
-  breadthCreatorMin: 0.1,
+  breadthAgeMin: 2,
+  breadthAge: 300,
+  breadthBuyers: 1,
+  breadthCreatorMin: 0.05,
   breadthCreatorMax: 3.0,
-  breadthReserveMin: 3,
+  breadthReserveMin: 0.5,
   breadthReserveMax: 80,
   breadthFlow5: -999,
-  breadthNetMin: 0.5,
-  breadthStake: 0.01,
-  breadthTp: 0.2,
-  breadthSl: 0.15,
-  breadthHold: 300,
+  breadthNetMin: -999,
+  breadthStake: 0.015,
+  breadthTp: 0.08,
+  breadthSl: 0.08,
+  breadthHold: 30,
   breadthUpgrade: false,
-  stakeEquityFrac: 0.6,
-  stakeAbsCap: 6.0,
+  stakeEquityFrac: 0.48,
+  stakeAbsCap: 30,
   timeStopSlots: 0,
   timeStopMult: 0.03,
-  reAgeMax: 600,
-  reFlow5: 0.1,
-  reBuyers: 5,
-  reDip: 0.03,
+  reAgeMax: 1200,
+  reFlow5: 0.05,
+  reBuyers: 4,
+  reDip: 0.02,
   reCooldown: 0,
-  reMomMin: 0.03,
+  reMomMin: 0.02,
   rideOn: true,
   rideRqMin: 35,
   rideRqMax: 78,
@@ -254,15 +268,28 @@ export const DEFAULT_PARAMS: Params = {
   rideTrailDrop: 0.08,
   rideHold: 400,
   tpPriceFrac: 1,
-  stakeRqFrac: 0,
-  primeMult: 1,
+  stakeRqFrac: 0.85,
+  primeMult: 3,
   evictOn: false,
   evictMultMax: 1.0,
   evictMinHold: 40,
   evictScoreMin: 1.5,
-  slippageBps: 2000,
-  sellSlippageBps: 5000,
+  slippageBps: 5000,
+  sellSlippageBps: 10000,
   minBuy: 0.01,
+  smartChunk: true,
+  useMarkCap: true,
+  stakeEquityCap: 30,
+  stakeBuyerCap: 0,
+  reStakeMult: 2,
+  ridePrimeMult: 2,
+  ridePrimeMbs: 0.2,
+  ridePrimeBuyers: 20,
+  primeAgeMax: 3,
+  primeMaxBuyShare: 0.3,
+  primeSellVolMax: 0,
+  rideTpFrac: 1,
+  breadthMaxSlots: 2,
 };
 
 interface FlowRec { slot: number; net: bigint }
@@ -310,6 +337,7 @@ interface Position {
   firstPrice: number;
   peakPrice: number;
   pricePartialDone: boolean;
+  ridePartialDone: boolean;
   stakeMult: number;
 }
 
@@ -323,6 +351,14 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
   const exiting = new Set<Pubkey>();
   const partialPending = new Set<Pubkey>();
   const primeMints = new Set<Pubkey>();
+  const scoreMults = new Map<Pubkey, number>();
+  // Candidate-scan skip: every entry shape needs recent flow (window <=
+  // maxFlowWin) or youth (breadth/launch age bounds), so a curve with no
+  // trade for longer than that and older than the young bound cannot
+  // qualify. Guarded so the swept parameter surface stays exact.
+  const skipOk = p.launchFlow5 > 0 && p.rideFlow5 > 0 && p.reFlow5 > 0 && p.pbFlow3 > 0 && p.flushFlow3 > 0 && p.surgeFlowSol > 0;
+  const maxFlowWin = Math.max(5, p.surgeWindow);
+  const youngAge = Math.max(p.breadthAge, p.launchAge);
 
   const pendingBuy = (state: BotState, mint: Pubkey): bigint => {
     let s = 0n;
@@ -449,7 +485,8 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
               tier: tiers.get(f.mint) ?? 'main', creatorSoldAtEntry: t?.creatorSoldAtEntry ?? 0n,
               firstPrice: t !== undefined && t.prices.length > 0 ? t.prices[t.prices.length - 1]!.price : 0,
               peakPrice: t !== undefined && t.prices.length > 0 ? t.prices[t.prices.length - 1]!.price : 0,
-              pricePartialDone: false, stakeMult: primeMints.has(f.mint) ? p.primeMult : 1,
+              pricePartialDone: false, ridePartialDone: false,
+              stakeMult: scoreMults.get(f.mint) ?? (primeMints.has(f.mint) ? p.primeMult : 1),
             });
           } else {
             o.spent += BigInt(f.quote_lamports) + BigInt(f.tx_fee_lamports);
@@ -506,8 +543,17 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const spent = o.spent;
         if (spent <= 0n) continue;
         const mult = Number(eq.equity) / Number(spent);
+        const mkNow = markOf(mint);
         const sellAll = (why: boolean) => {
           if (!why) return false;
+          if (p.smartChunk && mkNow !== undefined && mkNow.vq > mkNow.rq && mkNow.rq > 0n) {
+            const tMax = (mkNow.rq * mkNow.vt) / (mkNow.vq - mkNow.rq);
+            if (pos.token_amount > tMax && tMax > 0n) {
+              orders.push({ side: 'sell', mint, token_amount: tMax, max_slippage_bps: p.sellSlippageBps >= 0 ? p.sellSlippageBps : p.slippageBps });
+              partialPending.add(mint);
+              return true;
+            }
+          }
           orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: p.sellSlippageBps >= 0 ? p.sellSlippageBps : p.slippageBps });
           exiting.add(mint);
           return true;
@@ -515,7 +561,17 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         const priceNow = t.prices.length > 0 ? t.prices[t.prices.length - 1]!.price : 0;
         if (priceNow > o.peakPrice) o.peakPrice = priceNow;
         if (o.tier === 'ride') {
-          if (sellAll(mult >= 1 + p.rideTpGain)) continue;
+          if (mult >= 1 + p.rideTpGain && !o.ridePartialDone) {
+            if (p.rideTpFrac >= 1) { if (sellAll(true)) continue; }
+            const sellTokens = (pos.token_amount * BigInt(Math.round(p.rideTpFrac * 10_000))) / BPS;
+            if (sellTokens > 0n && sellTokens < pos.token_amount) {
+              orders.push({ side: 'sell', mint, token_amount: sellTokens, max_slippage_bps: p.sellSlippageBps >= 0 ? p.sellSlippageBps : p.slippageBps });
+              partialPending.add(mint);
+              o.ridePartialDone = true;
+              continue;
+            }
+            o.ridePartialDone = true;
+          }
           if (sellAll(mult <= 1 - p.stopLoss)) continue;
           if (mult >= 1 + p.rideTrailArm && o.peakEquity > 0n && Number(eq.equity) <= Number(o.peakEquity) * (1 - p.rideTrailDrop)) { if (sellAll(true)) continue; }
           if (sellAll(slot - o.firstFill >= p.rideHold)) continue;
@@ -587,13 +643,19 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       const minBuy = sol(p.minBuy);
       let equityNow = state.cash;
       for (const [mint] of state.positions) { const e2 = equityOf(mint); if (e2 !== null) equityNow += e2.value; }
-      const stakeCapSol = p.stakeEquityFrac > 0 ? Math.min(p.stakeAbsCap, Math.max(p.maxStake, p.stakeEquityFrac * (Number(equityNow) / 1e9))) : p.maxStake;
+      const equitySol = Number(equityNow) / 1e9;
+      const equityForStake = p.stakeEquityCap > 0 ? Math.min(equitySol, p.stakeEquityCap) : equitySol;
+      const stakeCapSol = p.stakeEquityFrac > 0 ? Math.min(p.stakeAbsCap, Math.max(p.maxStake, p.stakeEquityFrac * equityForStake)) : p.maxStake;
       const maxStake = sol(stakeCapSol);
       const stakeCapFor = (mint: Pubkey, mult: number): bigint => {
         let capSol = stakeCapSol * mult;
         if (p.stakeRqFrac > 0) {
           const cv = state.curves.get(mint);
           if (cv !== undefined) capSol = Math.min(capSol, Math.max(0.3, p.stakeRqFrac * (Number(cv.real_quote_reserves) / 1e9)));
+        }
+        if (p.stakeBuyerCap > 0) {
+          const bt = book.get(mint);
+          if (bt !== undefined) capSol = Math.min(capSol, Math.max(0.3, p.stakeBuyerCap * bt.buyers.size));
         }
         return sol(capSol);
       };
@@ -632,7 +694,11 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         if (!inProfit && !earlyDown) continue;
         if (flowOver(t, slot, p.addFlowWindow) < sol(p.addFlowMin)) continue;
         if (t.creatorSold > o.creatorSoldAtEntry && !inProfit) continue;
-        const cap = state.maxBuyLamports(mint);
+        let cap = state.maxBuyLamports(mint);
+        if (p.useMarkCap) {
+          const mk = markOf(mint);
+          if (mk !== undefined) { const mc = (mk.rq * BigInt(state.hello.caps.max_order_bps_of_real_reserve)) / BPS; if (mc > cap) cap = mc; }
+        }
         const room = capStake - already;
         const amount = room < cap ? room : cap;
         if (tryBuy(mint, amount) && o.tier === 'breadth') { o.tier = 'main'; tiers.set(mint, 'main'); }
@@ -648,9 +714,10 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
       for (const [mint, t] of book) {
         if (t.complete || t.entered) continue;
         if (state.positions.has(mint) || pendingBuy(state, mint) > 0n) continue;
+        const age = slot - t.born;
+        if (skipOk && slot - t.lastTradeSlot > maxFlowWin + 1 && age > youngAge + 1) continue;
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
-        const age = slot - t.born;
         const rq = curve.real_quote_reserves;
         const priceNow = t.prices.length > 0 ? t.prices[t.prices.length - 1]!.price : t.price0;
         const up = t.price0 > 0 ? priceNow / t.price0 - 1 : 0;
@@ -736,14 +803,18 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           break;
         }
         const t0 = book.get(mint)!;
-        const isPrime = tier === 'main' && t0.buyVol > 0n && Number(t0.maxBuy) <= 0.3 * Number(t0.buyVol) && t0.sellVol === 0n && slot - t0.born <= 3;
+        const isPrime = tier === 'main' && t0.buyVol > 0n && Number(t0.maxBuy) <= p.primeMaxBuyShare * Number(t0.buyVol) && t0.sellVol <= sol(p.primeSellVolMax) && slot - t0.born <= p.primeAgeMax;
         if (isPrime) primeMints.add(mint);
+        let entryMult = isPrime ? p.primeMult : 1;
+        if (t0.exits > 0) entryMult *= p.reStakeMult;
+        if (tier === 'ride' && t0.buyVol > 0n && Number(t0.maxBuy) <= p.ridePrimeMbs * Number(t0.buyVol) && t0.buyers.size >= p.ridePrimeBuyers) entryMult *= p.ridePrimeMult;
         const cap = state.maxBuyLamports(mint);
-        const capStake = stakeCapFor(mint, isPrime ? p.primeMult : 1);
+        const capStake = stakeCapFor(mint, entryMult);
         const amount = capStake < cap ? capStake : cap;
         if (tryBuy(mint, amount)) {
           committed += 1;
           tiers.set(mint, tier);
+          scoreMults.set(mint, entryMult);
           const t = book.get(mint)!;
           t.entered = true;
           t.creatorSoldAtEntry = t.creatorSold;
@@ -753,9 +824,12 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
 
       // ---- breadth tier (guardrail), one slot kept for main ----
       if (p.breadthOn) {
+        let breadthCount = 0;
+        for (const o of positions.values()) if (o.tier === 'breadth') breadthCount++;
         for (const [mint, t] of book) {
           if (orders.length >= replyCap) break;
           if (committed >= maxOpen - 1) break;
+          if (breadthCount >= p.breadthMaxSlots) break;
           if (t.complete || t.breadthDone || t.entered) continue;
           if (state.positions.has(mint) || pendingBuy(state, mint) > 0n) continue;
           const curve = state.curves.get(mint);
@@ -775,6 +849,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           const amount = stake < cap ? stake : cap;
           if (tryBuy(mint, amount)) {
             committed += 1;
+            breadthCount += 1;
             tiers.set(mint, 'breadth');
             t.breadthDone = true;
             t.creatorSoldAtEntry = t.creatorSold;
