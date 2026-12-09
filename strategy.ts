@@ -165,6 +165,8 @@ export interface Params {
   primeMaxBuyShare: number; // prime launch: largest buy share ceiling
   primeSellVolMax: number; // prime launch: cumulative sell SOL tolerated
   rideTpFrac: number; // fraction sold at ride take-profit (1 = all)
+  rideTpRqMin: number; // ride partial harvest only at/above this real reserve (SOL); below it the ride take-profit sells all
+  creatorDumpMinSpent: number; // creator-dump exit only for positions with at least this much SOL spent (smaller positions ride through creator sells)
   breadthMaxSlots: number; // maximum concurrent breadth positions
 }
 
@@ -288,7 +290,9 @@ export const DEFAULT_PARAMS: Params = {
   primeAgeMax: 3,
   primeMaxBuyShare: 0.3,
   primeSellVolMax: 0,
-  rideTpFrac: 1,
+  rideTpFrac: 0.8,
+  rideTpRqMin: 45,
+  creatorDumpMinSpent: 2,
   breadthMaxSlots: 2,
 };
 
@@ -544,6 +548,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         if (spent <= 0n) continue;
         const mult = Number(eq.equity) / Number(spent);
         const mkNow = markOf(mint);
+        const rqNow = mkNow !== undefined ? Number(mkNow.rq) / 1e9 : 0;
         const sellAll = (why: boolean) => {
           if (!why) return false;
           if (p.smartChunk && mkNow !== undefined && mkNow.vq > mkNow.rq && mkNow.rq > 0n) {
@@ -562,7 +567,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
         if (priceNow > o.peakPrice) o.peakPrice = priceNow;
         if (o.tier === 'ride') {
           if (mult >= 1 + p.rideTpGain && !o.ridePartialDone) {
-            if (p.rideTpFrac >= 1) { if (sellAll(true)) continue; }
+            if (p.rideTpFrac >= 1 || rqNow < p.rideTpRqMin) { if (sellAll(true)) continue; }
             const sellTokens = (pos.token_amount * BigInt(Math.round(p.rideTpFrac * 10_000))) / BPS;
             if (sellTokens > 0n && sellTokens < pos.token_amount) {
               orders.push({ side: 'sell', mint, token_amount: sellTokens, max_slippage_bps: p.sellSlippageBps >= 0 ? p.sellSlippageBps : p.slippageBps });
@@ -606,7 +611,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS) {
           continue;
         }
         if (sellAll(mult <= 1 - p.stopLoss)) continue;
-        if (p.creatorDumpFrac > 0 && t.creatorBought > 0n && t.creatorSold - o.creatorSoldAtEntry >= (t.creatorBought * BigInt(Math.round(p.creatorDumpFrac * 10_000))) / BPS) {
+        if (p.creatorDumpFrac > 0 && Number(spent) / 1e9 >= p.creatorDumpMinSpent && t.creatorBought > 0n && t.creatorSold - o.creatorSoldAtEntry >= (t.creatorBought * BigInt(Math.round(p.creatorDumpFrac * 10_000))) / BPS) {
           if (sellAll(true)) continue;
         }
         if (p.reversalPct > 0) {
